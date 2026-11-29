@@ -4124,11 +4124,14 @@
 				let isMobileAudioUnlocked = false;
 
 				function getMobileAudioContext() {
-					if (!mobileAudioCtx) {
+					if (!mobileAudioCtx || mobileAudioCtx.state === 'closed') {
 						const AudioCtx = window.AudioContext || window.webkitAudioContext;
 						if (AudioCtx) {
 							mobileAudioCtx = new AudioCtx();
 						}
+					}
+					if (mobileAudioCtx && mobileAudioCtx.state === 'suspended') {
+						mobileAudioCtx.resume().catch(() => {});
 					}
 					return mobileAudioCtx;
 				}
@@ -4169,16 +4172,18 @@
 
 					try {
 						const el = getSharedEdgeAudio();
-						if (el && !isMobileAudioUnlocked) {
-							el.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-							const p = el.play();
-							if (p && typeof p.then === "function") {
-								p.then(() => {
-									el.pause();
+						if (el) {
+							if (el.paused || el.error) {
+								el.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+								const p = el.play();
+								if (p && typeof p.then === "function") {
+									p.then(() => {
+										el.pause();
+										isMobileAudioUnlocked = true;
+									}).catch(() => {});
+								} else {
 									isMobileAudioUnlocked = true;
-								}).catch(() => {});
-							} else {
-								isMobileAudioUnlocked = true;
+								}
 							}
 						}
 					} catch (_) {}
@@ -4190,6 +4195,29 @@
 				["touchstart", "touchend", "pointerdown", "mousedown", "click", "keydown"].forEach((evt) => {
 					window.addEventListener(evt, unlockMobileAudio, { capture: true, passive: true });
 					document.addEventListener(evt, unlockMobileAudio, { capture: true, passive: true });
+				});
+
+				// Robust background/app-switch resume listeners for mobile browsers (iOS Safari & Android Chrome)
+				["visibilitychange", "pageshow", "focus"].forEach((evt) => {
+					window.addEventListener(evt, () => {
+						if (!document.hidden || evt === "pageshow" || evt === "focus") {
+							try {
+								unlockMobileAudio();
+								if (mobileAudioCtx) {
+									if (mobileAudioCtx.state === "suspended" || mobileAudioCtx.state === "closed") {
+										const AudioCtx = window.AudioContext || window.webkitAudioContext;
+										if (mobileAudioCtx.state === "closed" && AudioCtx) {
+											mobileAudioCtx = new AudioCtx();
+										}
+										mobileAudioCtx.resume().catch(() => {});
+									}
+								}
+								if (sharedEdgeAudio) {
+									try { sharedEdgeAudio.load(); } catch (_) {}
+								}
+							} catch (_) {}
+						}
+					});
 				});
 
 				// ---- Speech cancellation token ----
@@ -10219,6 +10247,10 @@
 					if (!text) return Promise.resolve();
 					if (typeof unlockMobileAudio === "function") {
 						unlockMobileAudio();
+					}
+					const ctx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : null;
+					if (ctx && ctx.state === "suspended") {
+						await ctx.resume().catch(() => {});
 					}
 
 					try {
