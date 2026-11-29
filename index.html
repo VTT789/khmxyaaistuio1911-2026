@@ -4255,7 +4255,7 @@
 
 				const killAllSpeech = window.killAllSpeech;
 
-				// ---- FIXED speakAutoSequence with cancellation token ----
+				// ---- FIXED speakAutoSequence with cancellation token & parallel prefetch ----
 				async function speakAutoSequence(chinese, khmer) {
 					if (typeof unlockMobileAudio === "function") unlockMobileAudio();
 					// Guard: if no text, just return
@@ -4271,8 +4271,6 @@
 
 					// Kill current audio without cancelling our new token
 					_killAudioOnly();
-					await new Promise(resolve => setTimeout(resolve, 30));
-					if (token.cancelled) return;
 
 					// If auto is active, clear any pending timer
 					if (autoTimer) {
@@ -4292,17 +4290,32 @@
 					let kmRateStr = kmRate === 0 ? '0%' : (kmRate > 0 ? '+' + kmRate + '%' : kmRate + '%');
 					const order = getSpeechOrder();
 
+					// Prefetch the second language immediately in parallel so it plays with 0ms wait
+					if (typeof prefetchTtsAudio === 'function') {
+						if (order === 'zh_first') {
+							if (kmReps > 0 && khmer && khmer.trim()) {
+								prefetchTtsAudio(khmer, kmVoice, kmRateStr);
+							}
+						} else {
+							if (zhReps > 0 && chinese && chinese.trim()) {
+								prefetchTtsAudio(chinese, zhVoice, rateStr);
+							}
+						}
+					}
+
 					const speakZh = async () => {
 						if (zhReps > 0 && chinese && chinese.trim()) {
 							for (let i = 0; i < zhReps; i++) {
 								if (token.cancelled) break;
 								try {
-									await callEdgeTTS(chinese, zhVoice, rateStr);
+									await callEdgeTTS(chinese, zhVoice, rateStr, token);
 								} catch (e) {
 									if (!token.cancelled) console.warn('TTS error:', e);
 								}
 								if (token.cancelled) break;
-								await new Promise(resolve => setTimeout(resolve, 50));
+								if (i < zhReps - 1) {
+									await new Promise(resolve => setTimeout(resolve, 40));
+								}
 							}
 						}
 					};
@@ -4312,12 +4325,14 @@
 							for (let i = 0; i < kmReps; i++) {
 								if (token.cancelled) break;
 								try {
-									await callEdgeTTS(khmer, kmVoice, kmRateStr);
+									await callEdgeTTS(khmer, kmVoice, kmRateStr, token);
 								} catch (e) {
 									if (!token.cancelled) console.warn('TTS error:', e);
 								}
 								if (token.cancelled) break;
-								await new Promise(resolve => setTimeout(resolve, 50));
+								if (i < kmReps - 1) {
+									await new Promise(resolve => setTimeout(resolve, 40));
+								}
 							}
 						}
 					};
@@ -10243,19 +10258,38 @@
 							n +=
 							`<div class="char-block"><div class="pinyin-top"></div><div class="chinese-main">${o}</div><div class="chinese-bottom">${o}</div></div>` } return n }
 				}
-				async function callEdgeTTS(text, voice, rate = null) {
-					if (!text) return Promise.resolve();
-					if (typeof unlockMobileAudio === "function") {
-						unlockMobileAudio();
-					}
-					const ctx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : null;
-					if (ctx && ctx.state === "suspended") {
-						await ctx.resume().catch(() => {});
-					}
+				const _ttsClientCache = new Map();
+				const _ttsClientInflight = new Map();
+				const _MAX_TTS_CLIENT_CACHE = 100;
 
-					try {
+				function _normalizeTtsRate(voice, rate) {
+					if (rate !== null && rate !== undefined && rate !== "" && voice && (voice.startsWith("zh-") || voice.startsWith("km-"))) {
+						return String(rate).trim();
+					}
+					return (voice || "").toLowerCase().startsWith("zh") ? "-15%" : "0%";
+				}
+
+				function _makeTtsCacheKey(text, voice, rate) {
+					return `${voice}|${_normalizeTtsRate(voice, rate)}|${String(text).trim()}`;
+				}
+
+				function fetchTtsAudioEntry(text, voice, rate = null) {
+					const cleanText = String(text || "").trim();
+					if (!cleanText) return Promise.resolve(null);
+					const key = _makeTtsCacheKey(cleanText, voice, rate);
+					const cached = _ttsClientCache.get(key);
+					if (cached) {
+						// Refresh LRU order
+						_ttsClientCache.delete(key);
+						_ttsClientCache.set(key, cached);
+						return Promise.resolve(cached);
+					}
+					let inflight = _ttsClientInflight.get(key);
+					if (inflight) return inflight;
+
+					inflight = (async () => {
 						const params = new URLSearchParams();
-						params.append("text", text);
+						params.append("text", cleanText);
 						params.append("voice", voice);
 						if (null !== rate && voice && (voice.startsWith("zh-") || voice.startsWith("km-"))) {
 							params.append("rate", rate);
@@ -10274,6 +10308,87 @@
 						if (!arrayBuffer || arrayBuffer.byteLength === 0) {
 							throw new Error("TTS empty audio data");
 						}
+						const contentType = resp.headers.get("content-type") || "audio/mpeg";
+						const entry = { arrayBuffer, contentType, decodedBuffer: null, decodedCtx: null };
+
+						// Pre-decode if Web Audio is available
+						const ctx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : null;
+						if (ctx) {
+							try {
+								entry.decodedBuffer = await new Promise((resolve, reject) => {
+									ctx.decodeAudioData(arrayBuffer.slice(0), resolve, reject);
+								});
+								entry.decodedCtx = ctx;
+							} catch (_) {}
+						}
+
+						if (_ttsClientCache.size >= _MAX_TTS_CLIENT_CACHE) {
+							const oldestKey = _ttsClientCache.keys().next().value;
+							if (oldestKey) _ttsClientCache.delete(oldestKey);
+						}
+						_ttsClientCache.set(key, entry);
+						return entry;
+					})().finally(() => {
+						_ttsClientInflight.delete(key);
+					});
+
+					_ttsClientInflight.set(key, inflight);
+					return inflight;
+				}
+
+				function prefetchTtsAudio(text, voice, rate = null) {
+					const cleanText = String(text || "").trim();
+					if (!cleanText || !voice) return;
+					fetchTtsAudioEntry(cleanText, voice, rate).catch(() => {});
+				}
+
+				function prefetchCurrentAndNextVocabAudio() {
+					try {
+						const zhVoice = document.getElementById("zhVoiceSelect")?.value;
+						const kmVoice = document.getElementById("kmVoiceSelect")?.value;
+						const rateSlider = document.getElementById("zhRateSlider");
+						const rate = rateSlider ? (parseInt(rateSlider.value) || 0) : 0;
+						const rateStr = rate === 0 ? "0%" : (rate > 0 ? "+" + rate + "%" : rate + "%");
+						const kmRateStr = getKmRateStr();
+
+						const active = getActiveVocabItemFallback();
+						if (active) {
+							if (active.khmer && kmVoice) prefetchTtsAudio(active.khmer, kmVoice, kmRateStr);
+							if (active.chinese && zhVoice) prefetchTtsAudio(active.chinese, zhVoice, rateStr);
+						}
+						// Also warm next sequential word (skip HuggingFace remote MMS space for next item to avoid queue congestion)
+						if (typeof sidebarIndices !== "undefined" && typeof sidebarFocusIdx !== "undefined" &&
+							sidebarFocusIdx + 1 < sidebarIndices.length) {
+							const nextItem = vocabList[sidebarIndices[sidebarFocusIdx + 1]];
+							if (nextItem) {
+								if (nextItem.chinese && zhVoice) prefetchTtsAudio(nextItem.chinese, zhVoice, rateStr);
+								if (nextItem.khmer && kmVoice && kmVoice !== "km-KH-MMS-Neural") {
+									prefetchTtsAudio(nextItem.khmer, kmVoice, kmRateStr);
+								}
+							}
+						}
+					} catch (_) {}
+				}
+
+				async function callEdgeTTS(text, voice, rate = null, cancelToken = null) {
+					if (!text) return Promise.resolve();
+					if (typeof unlockMobileAudio === "function") {
+						unlockMobileAudio();
+					}
+					const ctx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : null;
+					const resumePromise = (ctx && ctx.state === "suspended")
+						? ctx.resume().catch(() => {})
+						: Promise.resolve();
+
+					try {
+						// Start fetch immediately in parallel with AudioContext resume
+						const [entry] = await Promise.all([
+							fetchTtsAudioEntry(text, voice, rate),
+							resumePromise
+						]);
+						if (!entry || (cancelToken && cancelToken.cancelled)) {
+							return Promise.resolve();
+						}
 
 						// Stop any active Web Audio node
 						if (activeWebAudioSource) {
@@ -10290,20 +10405,27 @@
 						}
 
 						// Primary engine: Web Audio API (100% reliable after user gesture on iOS Safari / Android Chrome)
-						const ctx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : null;
-						if (ctx) {
-							if (ctx.state === "suspended") {
-								await ctx.resume().catch(() => {});
+						const playCtx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : ctx;
+						if (playCtx) {
+							if (playCtx.state === "suspended") {
+								await playCtx.resume().catch(() => {});
 							}
+							if (cancelToken && cancelToken.cancelled) return Promise.resolve();
 							try {
-								const audioBuffer = await new Promise((resolve, reject) => {
-									ctx.decodeAudioData(arrayBuffer.slice(0), resolve, reject);
-								});
+								let audioBuffer = (entry.decodedCtx === playCtx) ? entry.decodedBuffer : null;
+								if (!audioBuffer) {
+									audioBuffer = await new Promise((resolve, reject) => {
+										playCtx.decodeAudioData(entry.arrayBuffer.slice(0), resolve, reject);
+									});
+									entry.decodedBuffer = audioBuffer;
+									entry.decodedCtx = playCtx;
+								}
+								if (cancelToken && cancelToken.cancelled) return Promise.resolve();
 
 								return await new Promise((resolve) => {
-									const source = ctx.createBufferSource();
+									const source = playCtx.createBufferSource();
 									source.buffer = audioBuffer;
-									source.connect(ctx.destination);
+									source.connect(playCtx.destination);
 									activeWebAudioSource = source;
 
 									let hasEnded = false;
@@ -10334,10 +10456,12 @@
 							}
 						}
 
+						if (cancelToken && cancelToken.cancelled) return Promise.resolve();
+
 						// Fallback engine: Unlocked HTML5 audio element
 						const audioEl = typeof getSharedEdgeAudio === "function" ? getSharedEdgeAudio() : new Audio();
-						const mimeType = resp.headers.get("content-type") || "audio/mpeg";
-						const blob = new Blob([arrayBuffer], { type: mimeType });
+						const mimeType = entry.contentType || "audio/mpeg";
+						const blob = new Blob([entry.arrayBuffer], { type: mimeType });
 						const blobUrl = URL.createObjectURL(blob);
 						audioEl.src = blobUrl;
 
@@ -10502,13 +10626,13 @@
 						for (let i = 0; i < reps; i++) {
 							if (token.cancelled) break;
 							try {
-								await callEdgeTTS(t, voice, rateStr);
+								await callEdgeTTS(t, voice, rateStr, token);
 							} catch (err) {
 								if (!token.cancelled) console.warn("ZH TTS error:", err);
 							}
 							if (token.cancelled) break;
 							if (i < reps - 1) {
-								await new Promise(r => setTimeout(r, 50));
+								await new Promise(r => setTimeout(r, 40));
 							}
 						}
 						if (!token.cancelled && autoActive) {
@@ -10543,13 +10667,13 @@
 						for (let i = 0; i < reps; i++) {
 							if (token.cancelled) break;
 							try {
-								await callEdgeTTS(t, voice, rateStr);
+								await callEdgeTTS(t, voice, rateStr, token);
 							} catch (err) {
 								if (!token.cancelled) console.warn("KM TTS error:", err);
 							}
 							if (token.cancelled) break;
 							if (i < reps - 1) {
-								await new Promise(r => setTimeout(r, 50));
+								await new Promise(r => setTimeout(r, 40));
 							}
 						}
 						if (!token.cancelled && autoActive) {
@@ -10822,7 +10946,8 @@
 					const t = vocabList[e];
 					updateChineseDisplay(t.chinese || t.khmer), document.getElementById("khmerWord").innerText = t.khmer ||
 						"", document.querySelectorAll(".vocab-item").forEach(((e, t) => e.classList.toggle("active", t ===
-						sidebarFocusIdx))), applyStyles(), forceShrink(), applyBottomAutoScale()
+						sidebarFocusIdx))), applyStyles(), forceShrink(), applyBottomAutoScale(),
+						setTimeout(() => { if (typeof prefetchCurrentAndNextVocabAudio === "function") prefetchCurrentAndNextVocabAudio(); }, 0);
 				}
 
 			 let _sidebarStyleCacheKey = null;

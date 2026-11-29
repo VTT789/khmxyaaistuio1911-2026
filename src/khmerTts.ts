@@ -117,6 +117,53 @@ async function applyAudioTempo(
   }
 }
 
+async function fetchSingleGttsChunk(chunk: string, lang: string): Promise<Buffer> {
+  // Strategy 1: client=gtx
+  try {
+    const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(
+      lang
+    )}&ttsspeed=1&q=${encodeURIComponent(chunk)}`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent': CHROME_USER_AGENT,
+        Referer: 'https://translate.google.com/',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.ok) {
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength > 100) {
+        return Buffer.from(arr);
+      }
+    }
+  } catch (err) {
+    console.warn('gTTS gtx error:', err instanceof Error ? err.message : err);
+  }
+
+  // Strategy 2: client=tw-ob
+  try {
+    const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
+      lang
+    )}&ttsspeed=1&q=${encodeURIComponent(chunk)}`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent': CHROME_USER_AGENT,
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.ok) {
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength > 100) {
+        return Buffer.from(arr);
+      }
+    }
+  } catch (err) {
+    console.warn('gTTS tw-ob error:', err instanceof Error ? err.message : err);
+  }
+
+  throw new Error(`gTTS failed for chunk: ${chunk.slice(0, 30)}`);
+}
+
 /**
  * Synthesize speech using gTTS (Google Text-to-Speech) endpoint.
  */
@@ -130,63 +177,11 @@ export async function synthesizeGoogleTts(
     throw new Error('No speakable text provided for gTTS');
   }
 
-  const buffers: Buffer[] = [];
+  const buffers = await Promise.all(
+    chunks.map((chunk) => fetchSingleGttsChunk(chunk, lang))
+  );
 
-  for (const chunk of chunks) {
-    let chunkBuffer: Buffer | null = null;
-
-    // Strategy 1: client=gtx
-    try {
-      const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(
-        lang
-      )}&ttsspeed=1&q=${encodeURIComponent(chunk)}`;
-      const resp = await fetch(url, {
-        headers: {
-          'User-Agent': CHROME_USER_AGENT,
-          Referer: 'https://translate.google.com/',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (resp.ok) {
-        const arr = await resp.arrayBuffer();
-        if (arr.byteLength > 100) {
-          chunkBuffer = Buffer.from(arr);
-        }
-      }
-    } catch (err) {
-      console.warn('gTTS gtx error:', err instanceof Error ? err.message : err);
-    }
-
-    // Strategy 2: client=tw-ob
-    if (!chunkBuffer) {
-      try {
-        const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
-          lang
-        )}&ttsspeed=1&q=${encodeURIComponent(chunk)}`;
-        const resp = await fetch(url, {
-          headers: {
-            'User-Agent': CHROME_USER_AGENT,
-          },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (resp.ok) {
-          const arr = await resp.arrayBuffer();
-          if (arr.byteLength > 100) {
-            chunkBuffer = Buffer.from(arr);
-          }
-        }
-      } catch (err) {
-        console.warn('gTTS tw-ob error:', err instanceof Error ? err.message : err);
-      }
-    }
-
-    if (!chunkBuffer) {
-      throw new Error(`gTTS failed for chunk: ${chunk.slice(0, 30)}`);
-    }
-    buffers.push(chunkBuffer);
-  }
-
-  const combined = Buffer.concat(buffers);
+  const combined = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
   const adjusted = await applyAudioTempo(combined, 'audio/mpeg', rateStr);
 
   return {
@@ -219,7 +214,7 @@ export async function synthesizeMmsMetaKhmer(
       data: [cleaned, 'Khmer (khm)'],
       fn_index: 0,
     }),
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(4500),
   });
 
   if (!predictResp.ok) {
@@ -238,7 +233,7 @@ export async function synthesizeMmsMetaKhmer(
   }
 
   const audioResp = await fetch(`${spaceBase}/file=${filePath}`, {
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(4000),
   });
   if (!audioResp.ok) {
     throw new Error(`Meta MMS-TTS audio download HTTP ${audioResp.status}`);

@@ -162,6 +162,7 @@ interface CachedTtsAudio {
 }
 
 const ttsAudioCache = new Map<string, CachedTtsAudio>();
+const inflightTtsSynthesis = new Map<string, Promise<CachedTtsAudio>>();
 const MAX_TTS_CACHE_ENTRIES = 1000;
 
 async function synthesizeFallbackTtsBuffer(
@@ -409,45 +410,56 @@ async function handleSpeak(req: Request, res: Response) {
       return sendAudioBuffer(req, res, cached.buffer, cached.contentType);
     }
 
-    let audioBuffer: Buffer;
-    let contentType = 'audio/mpeg';
+    let synthPromise = inflightTtsSynthesis.get(cacheKey);
+    if (!synthPromise) {
+      synthPromise = (async (): Promise<CachedTtsAudio> => {
+        let audioBuffer: Buffer;
+        let contentType = 'audio/mpeg';
 
-    const customResult = await synthesizeCustomKhmerTts(
-      text,
-      voice,
-      formattedRate
-    ).catch((err) => {
-      console.warn('Custom Khmer TTS failed, falling back:', err instanceof Error ? err.message : err);
-      return null;
-    });
-
-    if (customResult) {
-      audioBuffer = customResult.buffer;
-      contentType = customResult.contentType;
-    } else {
-      const effectiveVoice = KHMER_EXTRA_VOICES.includes(voice as (typeof KHMER_EXTRA_VOICES)[number])
-        ? 'km-KH-SreymomNeural'
-        : voice;
-      try {
-        audioBuffer = await synthesizeEdgeTtsWithRetry(
+        const customResult = await synthesizeCustomKhmerTts(
           text,
-          effectiveVoice,
+          voice,
           formattedRate
-        );
-      } catch {
-        audioBuffer = await synthesizeFallbackTtsBuffer(text, effectiveVoice);
-      }
+        ).catch((err) => {
+          console.warn('Custom Khmer TTS failed, falling back:', err instanceof Error ? err.message : err);
+          return null;
+        });
+
+        if (customResult) {
+          audioBuffer = customResult.buffer;
+          contentType = customResult.contentType;
+        } else {
+          const effectiveVoice = KHMER_EXTRA_VOICES.includes(voice as (typeof KHMER_EXTRA_VOICES)[number])
+            ? 'km-KH-SreymomNeural'
+            : voice;
+          try {
+            audioBuffer = await synthesizeEdgeTtsWithRetry(
+              text,
+              effectiveVoice,
+              formattedRate
+            );
+          } catch {
+            audioBuffer = await synthesizeFallbackTtsBuffer(text, effectiveVoice);
+          }
+        }
+
+        if (ttsAudioCache.size >= MAX_TTS_CACHE_ENTRIES) {
+          const oldestKey = ttsAudioCache.keys().next().value;
+          if (oldestKey) {
+            ttsAudioCache.delete(oldestKey);
+          }
+        }
+        const entry = { buffer: audioBuffer, contentType };
+        ttsAudioCache.set(cacheKey, entry);
+        return entry;
+      })().finally(() => {
+        inflightTtsSynthesis.delete(cacheKey);
+      });
+      inflightTtsSynthesis.set(cacheKey, synthPromise);
     }
 
-    if (ttsAudioCache.size >= MAX_TTS_CACHE_ENTRIES) {
-      const oldestKey = ttsAudioCache.keys().next().value;
-      if (oldestKey) {
-        ttsAudioCache.delete(oldestKey);
-      }
-    }
-    ttsAudioCache.set(cacheKey, { buffer: audioBuffer, contentType });
-
-    return sendAudioBuffer(req, res, audioBuffer, contentType);
+    const result = await synthPromise;
+    return sendAudioBuffer(req, res, result.buffer, result.contentType);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('TTS error:', msg);
