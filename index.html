@@ -3676,19 +3676,34 @@
 				}
 
 				async function fetchEmojiForChinese(e) {
-					if (e) try { const t =
-								`https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=en&dt=t&q=${encodeURIComponent(e)}`,
-							n = await fetch(t),
-							o = (await n.json())[0][0][0].toLowerCase(); if (!o) return void emojiContainer.classList.add(
-							"hidden"); const i =
-								`https://emojihub.yurace.pro/api/search?q=${encodeURIComponent(o)}`,
-							a = await fetch(i),
-							r = await a.json(); if (r && r.length > 0) { const e = r.slice(0, 6).map((e => e.htmlCode ? e
-								.htmlCode[0] : "")).filter((e => e)); if (e.length) return currentEmojiText = e.join(
-								" "), emojiContainer.innerHTML = currentEmojiText, emojiContainer.classList.remove(
-								"hidden"), void emojiContainer.classList.add("visible") }
-						emojiContainer.classList.add("hidden") } catch (e) { console.error("Emoji fetch error:", e),
-							emojiContainer.classList.add("hidden") } else emojiContainer.classList.add("hidden")
+					if (!emojiContainer) return;
+					if (!e || !String(e).trim()) {
+						emojiContainer.classList.add("hidden");
+						emojiContainer.classList.remove("visible");
+						return;
+					}
+					try {
+						const resp = await fetch(`/api/emoji?q=${encodeURIComponent(String(e).trim())}`);
+						if (!resp.ok) {
+							emojiContainer.classList.add("hidden");
+							emojiContainer.classList.remove("visible");
+							return;
+						}
+						const data = await resp.json();
+						const list = Array.isArray(data?.emojis) ? data.emojis.filter(Boolean) : [];
+						if (list.length > 0) {
+							currentEmojiText = list.join(" ");
+							emojiContainer.innerHTML = currentEmojiText;
+							emojiContainer.classList.remove("hidden");
+							emojiContainer.classList.add("visible");
+							return;
+						}
+						emojiContainer.classList.add("hidden");
+						emojiContainer.classList.remove("visible");
+					} catch (_) {
+						emojiContainer.classList.add("hidden");
+						emojiContainer.classList.remove("visible");
+					}
 				}
 
 				function indexToLetter(e) { let t = "",

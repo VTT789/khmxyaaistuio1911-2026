@@ -470,6 +470,72 @@ async function handleSpeak(req: Request, res: Response) {
 app.get('/speak', handleSpeak);
 app.post('/speak', handleSpeak);
 
+const emojiLookupCache = new Map<string, string[]>();
+const MAX_EMOJI_CACHE_ENTRIES = 500;
+
+app.get('/api/emoji', async (req: Request, res: Response) => {
+  const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!rawQuery) {
+    return res.json({ emojis: [] });
+  }
+
+  const cached = emojiLookupCache.get(rawQuery);
+  if (cached) {
+    return res.json({ emojis: cached });
+  }
+
+  try {
+    const trUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=en&dt=t&q=${encodeURIComponent(
+      rawQuery
+    )}`;
+    const trResp = await fetch(trUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!trResp.ok) {
+      return res.json({ emojis: [] });
+    }
+    const trJson = (await trResp.json()) as Array<Array<Array<string>>>;
+    const translated = String(trJson?.[0]?.[0]?.[0] || '')
+      .trim()
+      .toLowerCase();
+    if (!translated) {
+      return res.json({ emojis: [] });
+    }
+
+    const emojiResp = await fetch(
+      `https://emojihub.yurace.pro/api/search?q=${encodeURIComponent(translated)}`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!emojiResp.ok) {
+      return res.json({ emojis: [] });
+    }
+    const items = (await emojiResp.json()) as Array<{ htmlCode?: string[] }>;
+    const emojis = Array.isArray(items)
+      ? items
+          .slice(0, 6)
+          .map((item) => (Array.isArray(item?.htmlCode) ? item.htmlCode[0] : ''))
+          .filter((code): code is string => Boolean(code))
+      : [];
+
+    if (emojiLookupCache.size >= MAX_EMOJI_CACHE_ENTRIES) {
+      const oldest = emojiLookupCache.keys().next().value;
+      if (oldest) emojiLookupCache.delete(oldest);
+    }
+    emojiLookupCache.set(rawQuery, emojis);
+    return res.json({ emojis });
+  } catch (err) {
+    console.warn(
+      'Emoji lookup error:',
+      err instanceof Error ? err.message : err
+    );
+    return res.json({ emojis: [] });
+  }
+});
+
 // Health check route
 app.get('/test', (_req: Request, res: Response) => {
   res.json({ status: 'healthy' });
