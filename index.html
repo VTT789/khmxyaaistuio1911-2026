@@ -4145,7 +4145,7 @@
 							mobileAudioCtx = new AudioCtx();
 						}
 					}
-					if (mobileAudioCtx && mobileAudioCtx.state === 'suspended') {
+					if (mobileAudioCtx && mobileAudioCtx.state !== 'running') {
 						mobileAudioCtx.resume().catch(() => {});
 					}
 					return mobileAudioCtx;
@@ -4171,7 +4171,7 @@
 					try {
 						const ctx = getMobileAudioContext();
 						if (ctx) {
-							if (ctx.state === "suspended") {
+							if (ctx.state !== "running") {
 								ctx.resume().catch(() => {});
 							}
 							if (!ctx.__primed) {
@@ -4187,13 +4187,13 @@
 
 					try {
 						const el = getSharedEdgeAudio();
-						if (el) {
+						if (el && !isMobileAudioUnlocked && !el._isActivelyPlaying) {
 							if (el.paused || el.error) {
 								el.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 								const p = el.play();
 								if (p && typeof p.then === "function") {
 									p.then(() => {
-										el.pause();
+										if (!el._isActivelyPlaying) el.pause();
 										isMobileAudioUnlocked = true;
 									}).catch(() => {});
 								} else {
@@ -4217,19 +4217,16 @@
 					window.addEventListener(evt, () => {
 						if (!document.hidden || evt === "pageshow" || evt === "focus") {
 							try {
-								unlockMobileAudio();
 								if (mobileAudioCtx) {
-									if (mobileAudioCtx.state === "suspended" || mobileAudioCtx.state === "closed") {
+									if (mobileAudioCtx.state === "closed") {
 										const AudioCtx = window.AudioContext || window.webkitAudioContext;
-										if (mobileAudioCtx.state === "closed" && AudioCtx) {
-											mobileAudioCtx = new AudioCtx();
-										}
+										if (AudioCtx) mobileAudioCtx = new AudioCtx();
+									}
+									if (mobileAudioCtx && mobileAudioCtx.state !== "running") {
 										mobileAudioCtx.resume().catch(() => {});
 									}
 								}
-								if (sharedEdgeAudio) {
-									try { sharedEdgeAudio.load(); } catch (_) {}
-								}
+								unlockMobileAudio();
 							} catch (_) {}
 						}
 					});
@@ -10310,13 +10307,26 @@
 							params.append("rate", rate);
 						}
 
-						const resp = await fetch("/speak", {
-							method: "POST",
-							headers: { "Content-Type": "application/x-www-form-urlencoded" },
-							body: params.toString()
-						});
-						if (!resp.ok) {
-							throw new Error("TTS fetch HTTP " + resp.status);
+						let resp = null;
+						let lastErr = null;
+						for (let attempt = 0; attempt < 2; attempt++) {
+							try {
+								resp = await fetch("/speak", {
+									method: "POST",
+									headers: { "Content-Type": "application/x-www-form-urlencoded" },
+									body: params.toString()
+								});
+								if (resp.ok) break;
+								lastErr = new Error("TTS fetch HTTP " + resp.status);
+							} catch (err) {
+								lastErr = err;
+							}
+							if (attempt === 0) {
+								await new Promise(r => setTimeout(r, 180));
+							}
+						}
+						if (!resp || !resp.ok) {
+							throw (lastErr || new Error("TTS fetch failed"));
 						}
 
 						const arrayBuffer = await resp.arrayBuffer();
@@ -10391,7 +10401,7 @@
 						unlockMobileAudio();
 					}
 					const ctx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : null;
-					const resumePromise = (ctx && ctx.state === "suspended")
+					const resumePromise = (ctx && ctx.state !== "running")
 						? ctx.resume().catch(() => {})
 						: Promise.resolve();
 
@@ -10412,6 +10422,7 @@
 						}
 						// Stop any active HTML5 audio
 						if (sharedEdgeAudio) {
+							sharedEdgeAudio._isActivelyPlaying = false;
 							try { sharedEdgeAudio.pause(); } catch (_) {}
 						}
 						if (currentAudio) {
@@ -10422,52 +10433,60 @@
 						// Primary engine: Web Audio API (100% reliable after user gesture on iOS Safari / Android Chrome)
 						const playCtx = typeof getMobileAudioContext === "function" ? getMobileAudioContext() : ctx;
 						if (playCtx) {
-							if (playCtx.state === "suspended") {
-								await playCtx.resume().catch(() => {});
+							if (playCtx.state !== "running") {
+								await Promise.race([
+									playCtx.resume().catch(() => {}),
+									new Promise(r => setTimeout(r, 400))
+								]);
 							}
 							if (cancelToken && cancelToken.cancelled) return Promise.resolve();
-							try {
-								let audioBuffer = (entry.decodedCtx === playCtx) ? entry.decodedBuffer : null;
-								if (!audioBuffer) {
-									audioBuffer = await new Promise((resolve, reject) => {
-										playCtx.decodeAudioData(entry.arrayBuffer.slice(0), resolve, reject);
+							if (playCtx.state === "running") {
+								try {
+									let audioBuffer = (entry.decodedCtx === playCtx) ? entry.decodedBuffer : null;
+									if (!audioBuffer) {
+										audioBuffer = await new Promise((resolve, reject) => {
+											playCtx.decodeAudioData(entry.arrayBuffer.slice(0), resolve, reject);
+										});
+										entry.decodedBuffer = audioBuffer;
+										entry.decodedCtx = playCtx;
+									}
+									if (cancelToken && cancelToken.cancelled) return Promise.resolve();
+
+									return await new Promise((resolve) => {
+										const source = playCtx.createBufferSource();
+										source.buffer = audioBuffer;
+										source.connect(playCtx.destination);
+										activeWebAudioSource = source;
+
+										let hasEnded = false;
+										const safetyMs = Math.max(4000, Math.ceil((audioBuffer.duration || 2) * 1000) + 2500);
+										const finish = () => {
+											if (hasEnded) return;
+											hasEnded = true;
+											clearTimeout(safetyTimer);
+											if (activeWebAudioSource === source) {
+												activeWebAudioSource = null;
+											}
+											resolve();
+										};
+										const safetyTimer = setTimeout(finish, safetyMs);
+
+										source.onended = finish;
+										source.start(0);
+
+										currentAudio = {
+											paused: false,
+											src: "",
+											pause: function() {
+												this.paused = true;
+												try { source.stop(); } catch (_) {}
+												finish();
+											}
+										};
 									});
-									entry.decodedBuffer = audioBuffer;
-									entry.decodedCtx = playCtx;
+								} catch (decodeErr) {
+									console.warn("Web Audio decode failed, falling back to HTMLAudioElement:", decodeErr);
 								}
-								if (cancelToken && cancelToken.cancelled) return Promise.resolve();
-
-								return await new Promise((resolve) => {
-									const source = playCtx.createBufferSource();
-									source.buffer = audioBuffer;
-									source.connect(playCtx.destination);
-									activeWebAudioSource = source;
-
-									let hasEnded = false;
-									const finish = () => {
-										if (hasEnded) return;
-										hasEnded = true;
-										if (activeWebAudioSource === source) {
-											activeWebAudioSource = null;
-										}
-										resolve();
-									};
-
-									source.onended = finish;
-									source.start(0);
-
-									currentAudio = {
-										paused: false,
-										src: "",
-										pause: function() {
-											this.paused = true;
-											try { source.stop(); } catch (_) {}
-											finish();
-										}
-									};
-								});
-							} catch (decodeErr) {
-								console.warn("Web Audio decode failed, falling back to HTMLAudioElement:", decodeErr);
 							}
 						}
 
@@ -10478,6 +10497,7 @@
 						const mimeType = entry.contentType || "audio/mpeg";
 						const blob = new Blob([entry.arrayBuffer], { type: mimeType });
 						const blobUrl = URL.createObjectURL(blob);
+						audioEl._isActivelyPlaying = true;
 						audioEl.src = blobUrl;
 
 						return await new Promise((resolve, reject) => {
@@ -10485,28 +10505,31 @@
 							const finish = () => {
 								if (hasEnded) return;
 								hasEnded = true;
+								clearTimeout(safetyTimer);
+								audioEl._isActivelyPlaying = false;
 								audioEl.onended = null;
 								audioEl.onerror = null;
 								try { URL.revokeObjectURL(blobUrl); } catch (_) {}
 								resolve();
 							};
-
-							audioEl.onended = finish;
-							audioEl.onerror = () => {
+							const fail = (err) => {
 								if (hasEnded) return;
 								hasEnded = true;
+								clearTimeout(safetyTimer);
+								audioEl._isActivelyPlaying = false;
+								audioEl.onended = null;
+								audioEl.onerror = null;
 								try { URL.revokeObjectURL(blobUrl); } catch (_) {}
-								reject(new Error("HTMLAudioElement playback error"));
+								reject(err);
 							};
+							const safetyTimer = setTimeout(finish, 15000);
+
+							audioEl.onended = finish;
+							audioEl.onerror = () => fail(new Error("HTMLAudioElement playback error"));
 
 							const playPromise = audioEl.play();
 							if (playPromise && typeof playPromise.catch === "function") {
-								playPromise.catch((err) => {
-									if (hasEnded) return;
-									hasEnded = true;
-									try { URL.revokeObjectURL(blobUrl); } catch (_) {}
-									reject(err);
-								});
+								playPromise.catch((err) => fail(err));
 							}
 
 							currentAudio = {
@@ -12005,6 +12028,14 @@
 			}
 		};
 
+					let lastKhmerSpeakTs = 0;
+					const triggerKhmerTapSpeak = () => {
+						const now = Date.now();
+						if (now - lastKhmerSpeakTs < 350) return;
+						lastKhmerSpeakTs = now;
+						speakKhmerFromMain();
+					};
+
 					khmerElement.style.position = "absolute";
 					khmerElement.style.left = khmerX + "%";
 					khmerElement.style.top = khmerY + "%";
@@ -12020,7 +12051,7 @@
 						if (copyLocked) {
 							return;
 						}
-						speakKhmerFromMain();
+						triggerKhmerTapSpeak();
 					}));
 
 					khmerElement.addEventListener("mousedown", newOnKhmerPointerDown);
@@ -12048,13 +12079,13 @@
 					let hasMovedLocal = false;
 
 					const onKhmerDragStart = (ev) => {
+						if (ev.touches && ev.touches.length > 1) return;
 						const touch = ev.clientX !== undefined ? ev : (ev.touches ? ev.touches[0] : null);
 						if (!touch) return;
 						const cx = touch.clientX || 0;
 						const cy = touch.clientY || 0;
 						startXLocal = cx;
 						startYLocal = cy;
-						const rect = khmerElement.getBoundingClientRect();
 						startLeftLocal = khmerX;
 						startTopLocal = khmerY;
 						hasMovedLocal = false;
@@ -12063,16 +12094,21 @@
 
 						const onMove = (ev2) => {
 							if (!dragActiveLocal) return;
+							if (ev2.touches && ev2.touches.length > 1) {
+								dragActiveLocal = false;
+								return;
+							}
 							const t2 = ev2.clientX !== undefined ? ev2 : (ev2.touches ? ev2.touches[0] : null);
 							if (!t2) return;
 							const cx2 = t2.clientX || 0;
 							const cy2 = t2.clientY || 0;
 							const dx = cx2 - startXLocal;
 							const dy = cy2 - startYLocal;
-							if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
-								hasMovedLocal = true;
-								ev2.preventDefault();
+							if (!hasMovedLocal && Math.abs(dx) <= 10 && Math.abs(dy) <= 10) {
+								return;
 							}
+							hasMovedLocal = true;
+							if (ev2.cancelable) ev2.preventDefault();
 							const areaRect = canvas.getBoundingClientRect();
 							let newX = startLeftLocal + (dx / areaRect.width) * 100;
 							let newY = startTopLocal + (dy / areaRect.height) * 100;
@@ -12082,11 +12118,16 @@
 							khmerElement.style.top = khmerY + "%";
 						};
 
-						const onEnd = () => {
+						const onEnd = (evEnd) => {
+							const wasTap = dragActiveLocal && !hasMovedLocal && !khmerLongPressTriggered && !copyLocked && !isPinching;
 							dragActiveLocal = false;
 							khmerElement.style.cursor = "grab";
-							saveAllDragPositions();
-							forceShrink();
+							if (hasMovedLocal) {
+								saveAllDragPositions();
+								forceShrink();
+							} else if (wasTap && evEnd && evEnd.type === "touchend") {
+								triggerKhmerTapSpeak();
+							}
 							window.removeEventListener("mousemove", onMove);
 							window.removeEventListener("mouseup", onEnd);
 							window.removeEventListener("touchmove", onMove);

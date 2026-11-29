@@ -6,7 +6,11 @@ import fs from 'fs';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import { synthesizeEdgeTtsWithRetry } from './src/edgeTts.ts';
-import { synthesizeCustomKhmerTts, KHMER_EXTRA_VOICES } from './src/khmerTts.ts';
+import {
+  synthesizeCustomKhmerTts,
+  synthesizeGoogleTts,
+  KHMER_EXTRA_VOICES,
+} from './src/khmerTts.ts';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -416,8 +420,9 @@ async function handleSpeak(req: Request, res: Response) {
         let audioBuffer: Buffer;
         let contentType = 'audio/mpeg';
 
+        const speakText = text.replace(/[\u200B-\u200D\uFEFF]/g, '').trim() || text;
         const customResult = await synthesizeCustomKhmerTts(
-          text,
+          speakText,
           voice,
           formattedRate
         ).catch((err) => {
@@ -434,12 +439,26 @@ async function handleSpeak(req: Request, res: Response) {
             : voice;
           try {
             audioBuffer = await synthesizeEdgeTtsWithRetry(
-              text,
+              speakText,
               effectiveVoice,
               formattedRate
             );
           } catch {
-            audioBuffer = await synthesizeFallbackTtsBuffer(text, effectiveVoice);
+            if (effectiveVoice.toLowerCase().startsWith('km')) {
+              try {
+                const gttsFallback = await synthesizeGoogleTts(
+                  speakText,
+                  'km',
+                  formattedRate
+                );
+                audioBuffer = gttsFallback.buffer;
+                contentType = gttsFallback.contentType;
+              } catch {
+                audioBuffer = await synthesizeFallbackTtsBuffer(speakText, effectiveVoice);
+              }
+            } else {
+              audioBuffer = await synthesizeFallbackTtsBuffer(speakText, effectiveVoice);
+            }
           }
         }
 
